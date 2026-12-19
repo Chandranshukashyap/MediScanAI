@@ -6,3 +6,4 @@ python-multipart==0.0.34
 pydantic==2.14.4
 numpy
 opencv-python-headless
+rapidocr-onnxruntime; sys_platform == "linux"
