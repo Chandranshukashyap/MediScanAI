@@ -346,7 +346,8 @@ def extract_json_object(raw_content: str) -> str:
 
 
 def is_rejected_by_ai(clean_json: str) -> bool:
-    """Model ke NOT_A_MEDICINE signal ya payment name ko DB/response se pehle pakadta hai."""
+    """Sirf payment/QR words hone par reject karta hai (valid medicines kabhi block nahi hongi)."""
+    print("[MediScan] AI JSON preview:", clean_json[:250])
     try:
         data = json.loads(clean_json)
     except json.JSONDecodeError:
@@ -358,32 +359,19 @@ def is_rejected_by_ai(clean_json: str) -> bool:
     name = str(data.get("medicine_name", "")).strip()
     comp = str(data.get("composition", "")).strip()
 
-    if not name or name.upper() == "NOT_A_MEDICINE" or "not_a_medicine" in name.lower():
-        return True
-    if is_non_medicine_text(name) or is_non_medicine_text(comp):
-        return True
-    return False
+    return is_non_medicine_text(name) or is_non_medicine_text(comp)
 
 
-# 4. General Mode prompt (hardcoded fever examples hata kar strict validation add ki gayi hai)
+# 4. General Mode prompt (clean — no Rule 0, no hardcoded fever copy-paste bug)
 SYSTEM_PROMPT = (
     "Tum ek helpful medical assistant ho jo gaon aur shehar ke aam logon ko "
     "dawai ki jaankari bilkul aasan bol-chaal wali Hinglish me samjhata hai.\n\n"
-    "CRITICAL RULE 0 (CHECK FIRST — NON-MEDICINE GUARD):\n"
-    "- Sabse pehle check karo ki photo ya text sach me kisi real dawai (tablet, capsule, syrup, "
-    "injection, ointment, drops, strip ya medicine box) ka hai ya nahi.\n"
-    "- Agar yeh QR code, UPI/Paytm/PhonePe/GPay scanner, payment receipt, selfie, insaan, "
-    "jaanwar, khaana, electronics, currency note, blank page, ya koi bhi non-medicine cheez hai:\n"
-    "  * medicine_name me exact 'NOT_A_MEDICINE' likho.\n"
-    "  * composition, uses, general_dosage, side_effects, precautions, aur voice_script me sirf khaali string '' rakho.\n"
-    f"  * disclaimer me '{DEFAULT_WARNING}' rakho.\n"
-    "  * Non-medicine input ke liye kabhi bhi bukhar, dard ya kisi dawai ki fake jaankari mat bharo.\n\n"
     "Strict Language Rules:\n"
     "- Kathin Urdu ya shuddh Hindi shabd BILKUL use mat karo (jaise 'mashwara', 'gurde', "
     "'jigar', 'garbhvati', 'stanpan', 'upyog', 'sunn hataaye').\n"
     "- Unki jagah rozmarra ke aasan shabd likho: 'doctor ki salah', 'kidney', 'liver', "
     "'pregnant mahila', 'doodh pilane wali maa', 'khane ke baad', 'goli'.\n\n"
-    "Field Rules (sirf asli dawai ke liye):\n"
+    "Field Rules:\n"
     "1. uses: 1-2 aasan lines me sirf isi dawai ka asli kaam batao (kis bimari ya takleef me li jaati hai).\n"
     "2. general_dosage: Bilkul aasan bhasha me batao ki kitni goli, din me kitni baar, "
     "aur kab leni hai. Agar high-risk ya prescription-only dawai hai toh likho: "
@@ -412,9 +400,6 @@ def build_safety_system_prompt(
         f"- Problem / Symptom: {problem}\n"
         f"- Purani Bimari / Conditions: {cond_text}\n"
         f"- Allergy ya abhi chal rahi dawai: {meds_text}\n\n"
-        "Non-medicine Reminder:\n"
-        "- Agar Rule 0 trigger ho (medicine_name = 'NOT_A_MEDICINE'), toh safety_color = 'red', "
-        "is_problem_match = false rakho, aur baaki extra safety text fields '' chhod do.\n\n"
         "3-Color Match Rules:\n"
         "1. safety_color = 'green': Medicine user ke problem ke liye aam taur par use hoti hai "
         "AUR saved conditions, allergy, ya chal rahi dawai se koi bada conflict nahi hai. "
@@ -513,7 +498,7 @@ async def analyze_medicine(
         })
         user_content.append({
             "type": "text",
-            "text": "Is photo ko pehle check karo ki yeh asli dawai hai ya nahi. Agar dawai hai toh analyze karke poori jaankari JSON me do, warna Rule 0 ke hisaab se medicine_name me 'NOT_A_MEDICINE' likho.",
+            "text": "Is medicine ki photo ko analyze karke poori jaankari JSON me do.",
         })
 
     # Step B: Agar dawai ka naam type kiya gaya hai
@@ -595,14 +580,10 @@ async def analyze_medicine(
                     },
                 )
 
-            # Optional future hook: agar DB cache joda ho to yahin ocr_text par cache lookup kar sakte ho
-
             fallback_prompt = (
-                "Yeh text ek photo se local OCR dwara nikala gaya hai "
+                "Yeh text ek medicine strip/box ki photo se local OCR dwara nikala gaya hai "
                 "(isme chhoti OCR spelling galti jaise 0/O ya 1/I ho sakti hai). "
-                "Pehle verify karo ki yeh sach me koi dawai hai ya nahi. "
-                "Agar dawai hai toh sahi naam pehchaankar poori jaankari JSON me do, "
-                "warna Rule 0 ke hisaab se medicine_name me exact 'NOT_A_MEDICINE' likho:\n\n"
+                "Sahi dawai pehchaankar poori jaankari JSON me do:\n\n"
                 + "\n".join(fallback_inputs)
             )
 
@@ -620,13 +601,13 @@ async def analyze_medicine(
 
         clean_json = extract_json_object(raw_content)
 
-        # Pydantic validation se pehle hi NOT_A_MEDICINE / QR guard check
+        # Pydantic validation se pehle hi payment / QR guard check
         if is_rejected_by_ai(clean_json):
             raise HTTPException(
                 status_code=400,
                 detail={
-                    "status": "not_medicine",
-                    "message": "Yeh photo kisi dawai ki nahi lag rahi. Kripya medicine strip ya box ka saaf photo scan karein.",
+                    "status": "qr_code",
+                    "message": "Yeh kisi payment QR ya non-medicine card ka input hai. Kripya sahi medicine scan ya search karein.",
                 },
             )
 
