@@ -1,24 +1,31 @@
 import base64
+import hashlib
 import json
 import os
 import re
 import time
+from typing import Literal
+
 import cv2
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAI
+from pydantic import Field
+
+from db import Base, DB_NAME, DB_TYPE, SessionLocal, engine
+from models import MedicineScan, ScanCache
 from schemas import (
     MedicineInfo,
+    MedicineResponse,
     SafetyMatch,
     SafetyMedicineLLMOutput,
     SafetyMedicineResponse,
 )
 
-# 1. Environment variables & FastAPI app setup
+# 1. Basic setup
 load_dotenv(override=True)
-
 app = FastAPI()
 
 app.add_middleware(
@@ -31,31 +38,285 @@ app.add_middleware(
 
 api_key = os.getenv("NVIDIA_API_KEY")
 if not api_key:
-    raise RuntimeError("NVIDIA_API_KEY .env file me missing hai.")
+    raise RuntimeError("NVIDIA_API_KEY .env ya Render Environment me missing hai.")
 
 NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-
 client = OpenAI(
     base_url="https://integrate.api.nvidia.com/v1",
     api_key=api_key,
     timeout=25.0,
+    max_retries=0,  # Double retry rokne ke liye retry hamara helper karega
 )
 
+DEFAULT_LANGUAGE = "hinglish"
 MAX_IMAGE_SIZE = 5 * 1024 * 1024  # 5 MB
 DEFAULT_WARNING = (
     "Yeh jaankari sirf samajhne ke liye hai. "
     "Koi bhi dawai lene se pehle apne doctor se zaroor salah lein."
 )
-
-# Word-boundary regex taaki "Lupin" jaise pharma naam kabhi "upi" se block na hon
-PAYMENT_TOKEN_PATTERN = re.compile(
-    r"\b(upi|bhim|gpay|paytm|phonepe|qrcode)\b", re.IGNORECASE
+NOT_MEDICINE_DEFAULT_MSG = (
+    "Yeh kisi dawai se related photo ya naam nahi hai. "
+    "Kripya medicine ka patta (strip), tablet, syrup bottle/shishi, "
+    "cream/ointment tube, ya sahi dawai ka naam scan/search karein."
 )
-UPI_HANDLE_PATTERN = re.compile(
-    r"(upi://|@(paytm|ybl|oksbi|okaxis|okhdfcbank|ibl|axl|apl|upi|waicici|wahdfcbank)\b)",
+
+
+# 2. Strict Medicine-Only Gatekeeper schemas (schemas.py ko bina edit kiye wrap karta hai)
+VALID_MEDICINE_TYPE = Literal[
+    "tablet_strip",
+    "bottle_syrup",
+    "cream_ointment",
+    "drops_inhaler",
+    "injection_sachet",
+    "medicine_name",
+    "not_medicine",
+]
+GATE_FIELDS = {"is_medicine", "detected_type", "rejection_reason"}
+
+
+class GeneralMedicineGateOutput(MedicineInfo):
+    is_medicine: bool = Field(
+        ...,
+        description=(
+            "True sirf tab jab photo ya text clearly kisi asli dawai ka ho "
+            "(patta/strip, tablet, capsule, medicine bottle/syrup/shishi, "
+            "cream/ointment/gel tube, drops, inhaler, injection/vial, sachet/ORS, "
+            "medicine box, ya real medicine brand/salt naam). Baaki sabke liye false."
+        ),
+    )
+    detected_type: VALID_MEDICINE_TYPE = Field(
+        ...,
+        description="Medicine category chuno, ya non-medicine ke liye 'not_medicine'.",
+    )
+    rejection_reason: str = Field(
+        ...,
+        description=(
+            "Agar is_medicine false hai to 1 chhoti simple Hinglish line me batao kya dikha. "
+            "True hone par empty string ''."
+        ),
+    )
+
+
+class SafetyMedicineGateOutput(SafetyMedicineLLMOutput):
+    is_medicine: bool = Field(
+        ...,
+        description=(
+            "True sirf tab jab photo ya text clearly kisi asli dawai ka ho "
+            "(patta/strip, tablet, capsule, medicine bottle/syrup/shishi, "
+            "cream/ointment/gel tube, drops, inhaler, injection/vial, sachet/ORS, "
+            "medicine box, ya real medicine brand/salt naam). Baaki sabke liye false."
+        ),
+    )
+    detected_type: VALID_MEDICINE_TYPE = Field(
+        ...,
+        description="Medicine category chuno, ya non-medicine ke liye 'not_medicine'.",
+    )
+    rejection_reason: str = Field(
+        ...,
+        description=(
+            "Agar is_medicine false hai to 1 chhoti simple Hinglish line me batao kya dikha. "
+            "True hone par empty string ''."
+        ),
+    )
+
+
+# 3. Database helpers (medicine_scans + scan_cache, fail-open design)
+_db_ready = False
+_ocr_engine = None
+
+
+def init_db() -> bool:
+    global _db_ready
+    if _db_ready:
+        return True
+    try:
+        Base.metadata.create_all(bind=engine)
+        _db_ready = True
+        print(f"[MediScan] DB ready ({DB_TYPE}: {DB_NAME})")
+        return True
+    except Exception as e:
+        print(f"[MediScan] DB init warning: {e}")
+        return False
+
+
+def normalize_composition(value) -> str:
+    if isinstance(value, list):
+        return ", ".join(str(x).strip() for x in value if str(x).strip())
+    return str(value or "").strip()
+
+
+def normalize_list(value) -> list[str]:
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
+
+
+def row_to_medicine_response(row: MedicineScan, from_cache: bool) -> dict:
+    return MedicineResponse(
+        scan_id=row.id,
+        language=row.language or DEFAULT_LANGUAGE,
+        scan_type=row.scan_type or "text",
+        from_cache=from_cache,
+        medicine_name=row.medicine_name,
+        composition=normalize_composition(row.composition),
+        uses=normalize_list(row.uses),
+        general_dosage=row.general_dosage or "",
+        side_effects=normalize_list(row.side_effects),
+        precautions=normalize_list(row.precautions),
+        voice_script=row.voice_script or "",
+        disclaimer=row.disclaimer or DEFAULT_WARNING,
+    ).model_dump()
+
+
+def get_general_from_medicine_scans(norm_name: str) -> dict | None:
+    if not norm_name or not init_db():
+        return None
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(MedicineScan)
+            .filter(
+                MedicineScan.normalized_name == norm_name[:255],
+                MedicineScan.language == DEFAULT_LANGUAGE,
+            )
+            .order_by(MedicineScan.id.desc())
+            .first()
+        )
+        return row_to_medicine_response(row, from_cache=True) if row else None
+    except Exception as e:
+        print(f"[MediScan] medicine_scans read warning: {e}")
+        return None
+    finally:
+        db.close()
+
+
+def save_general_to_medicine_scans(med_data: MedicineInfo, scan_type: str) -> dict:
+    """medicine_scans me clean row save karta hai (duplicate avoid karke)."""
+    norm_name = clean_text(med_data.medicine_name)[:255]
+    if init_db():
+        db = SessionLocal()
+        try:
+            existing = (
+                db.query(MedicineScan)
+                .filter(
+                    MedicineScan.normalized_name == norm_name,
+                    MedicineScan.language == DEFAULT_LANGUAGE,
+                )
+                .order_by(MedicineScan.id.desc())
+                .first()
+            )
+            if existing:
+                return row_to_medicine_response(existing, from_cache=False)
+
+            new_row = MedicineScan(
+                normalized_name=norm_name,
+                medicine_name=med_data.medicine_name.strip()[:255],
+                language=DEFAULT_LANGUAGE,
+                scan_type=scan_type,
+                identification_status="identified",
+                composition=med_data.composition,
+                uses=med_data.uses,
+                general_dosage=med_data.general_dosage,
+                side_effects=med_data.side_effects,
+                precautions=med_data.precautions,
+                voice_script=med_data.voice_script,
+                disclaimer=med_data.disclaimer,
+            )
+            db.add(new_row)
+            db.commit()
+            db.refresh(new_row)
+            return row_to_medicine_response(new_row, from_cache=False)
+        except Exception as e:
+            db.rollback()
+            print(f"[MediScan] medicine_scans save warning: {e}")
+        finally:
+            db.close()
+
+    # Fail-open fallback agar kisi pal DB unreachable ho
+    return MedicineResponse(
+        scan_id=0,
+        language=DEFAULT_LANGUAGE,
+        scan_type=scan_type,
+        from_cache=False,
+        **med_data.model_dump(),
+    ).model_dump()
+
+
+def get_from_scan_cache(cache_key: str) -> dict | None:
+    if not init_db():
+        return None
+    db = SessionLocal()
+    try:
+        row = db.get(ScanCache, cache_key)
+        if not row:
+            return None
+        data = json.loads(row.data_json)
+        if "from_cache" in data:
+            data["from_cache"] = True
+        return data
+    except Exception as e:
+        print(f"[MediScan] scan_cache read warning: {e}")
+        return None
+    finally:
+        db.close()
+
+
+def save_to_scan_cache(
+    cache_key: str,
+    medicine_name: str,
+    data: dict,
+    detected_type: str = "",
+) -> None:
+    if not init_db():
+        return
+    db = SessionLocal()
+    try:
+        payload = json.dumps(data, ensure_ascii=False)
+        existing = db.get(ScanCache, cache_key)
+        if existing:
+            existing.medicine_name = medicine_name[:255]
+            existing.detected_type = detected_type[:50]
+            existing.data_json = payload
+        else:
+            db.add(
+                ScanCache(
+                    cache_key=cache_key[:255],
+                    medicine_name=medicine_name[:255],
+                    detected_type=detected_type[:50],
+                    data_json=payload,
+                )
+            )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"[MediScan] scan_cache save warning: {e}")
+    finally:
+        db.close()
+
+
+init_db()
+
+
+# 4. Helpers: Pre-Checks, Smart QR, Resize & Cache Keys
+def clean_text(text: str) -> str:
+    return " ".join((text or "").lower().strip().split())
+
+
+def safe_name_part(text: str) -> str:
+    cleaned = clean_text(text)
+    if len(cleaned) <= 120:
+        return cleaned
+    return hashlib.sha256(cleaned.encode()).hexdigest()[:32]
+
+
+PAYMENT_PATTERN = re.compile(
+    r"\b(upi|bhim|gpay|paytm|phonepe|qrcode)\b"
+    r"|upi://|@(paytm|ybl|oksbi|okaxis|okhdfcbank|ibl|axl|apl|upi|waicici|wahdfcbank)\b",
     re.IGNORECASE,
 )
-NON_MEDICINE_PHRASES = (
+BLOCK_PHRASES = (
     "google pay",
     "qr code",
     "scan and pay",
@@ -65,149 +326,179 @@ NON_MEDICINE_PHRASES = (
     "accepts payment",
     "merchant id",
 )
+OBVIOUS_CHAT_WORDS = {
+    "hi", "hii", "hello", "hey", "namaste", "bye", "ok", "okay",
+    "thanks", "thank you", "test", "testing", "kaise ho", "kya haal hai",
+    "good morning", "good evening", "good night",
+}
 
-# Lazy-loaded RapidOCR engine (sirf 503 aane par RAM me load hoga)
-_ocr_engine = None
 
-
-# 2. Validation, QR Check, Image Compression & OCR Helpers
-def is_non_medicine_text(text: str) -> bool:
-    """Paytm / UPI / PhonePe / QR card text pehchanta hai."""
+def is_payment_text(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
-    if UPI_HANDLE_PATTERN.search(low) or PAYMENT_TOKEN_PATTERN.search(low):
-        return True
-    return any(phrase in low for phrase in NON_MEDICINE_PHRASES)
+    return bool(PAYMENT_PATTERN.search(low)) or any(p in low for p in BLOCK_PHRASES)
 
 
-def detect_qr_code(gray_image: np.ndarray) -> tuple[bool, str]:
-    """
-    Payment QR code ya bade QR card ko reject karta hai.
-    Medicine box ke corner wale chhote manufacturer QR ko allow karta hai.
-    """
-    try:
-        sh, sw = gray_image.shape[:2]
-        scale = min(1000 / max(sh, sw), 1.0)
-        scan_img = (
-            cv2.resize(
-                gray_image,
-                (int(sw * scale), int(sh * scale)),
-                interpolation=cv2.INTER_AREA,
-            )
-            if scale < 1.0
-            else gray_image
-        )
-        nh, nw = scan_img.shape[:2]
-        img_area = max(nh * nw, 1)
-
-        detector = cv2.QRCodeDetector()
-        candidates = [scan_img]
-
-        # Colored/logo QR (jaise Paytm banner) ke liye Otsu binary backup check
-        _, thresh = cv2.threshold(
-            scan_img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
-        candidates.append(thresh)
-
-        for candidate in candidates:
-            decoded, points, _ = detector.detectAndDecode(candidate)
-
-            if decoded and is_non_medicine_text(decoded):
-                return (
-                    True,
-                    "Yeh ek payment QR code hai, dawai ka photo nahi. Kripya medicine strip ya box scan karein.",
-                )
-
-            if points is not None and len(points) > 0:
-                pts = points.reshape(-1, 2).astype(np.float32)
-                _, _, bw, bh = cv2.boundingRect(pts)
-                if bw > 0 and bh > 0:
-                    area_ratio = (bw * bh) / img_area
-                    aspect_ratio = bw / bh
-                    if area_ratio >= 0.08 and 0.60 <= aspect_ratio <= 1.60:
-                        return (
-                            True,
-                            "Yeh ek QR code hai, dawai ka photo nahi. Kripya medicine strip ya box scan karein.",
-                        )
-    except Exception as e:
-        print(f"[MediScan] QR check skipped: {e}")
-
+def is_obvious_non_medicine_query(text: str) -> tuple[bool, str]:
+    cleaned = clean_text(text)
+    if not cleaned:
+        return False, ""
+    if is_payment_text(cleaned):
+        return True, "Yeh payment QR ya non-medicine text hai. Kripya sahi dawai ka naam daalein."
+    if not re.search(r"[a-zA-Z]", cleaned):
+        return True, "Sirf number ya symbol dawai ka naam nahi hota. Kripya sahi medicine ka naam daalein."
+    if cleaned in OBVIOUS_CHAT_WORDS:
+        return True, NOT_MEDICINE_DEFAULT_MSG
     return False, ""
 
 
-def check_image_quality(image_bytes: bytes) -> dict:
-    image_array = np.frombuffer(image_bytes, dtype=np.uint8)
-    image = cv2.imdecode(image_array, cv2.IMREAD_GRAYSCALE)
+def check_ai_medicine_gate(parsed: dict) -> tuple[bool, str, str]:
+    if not isinstance(parsed, dict):
+        return False, NOT_MEDICINE_DEFAULT_MSG, "not_medicine"
 
-    if image is None:
-        return {
-            "valid": False,
-            "status": "invalid",
-            "message": "Image open nahi ho rahi.",
-        }
+    raw_flag = parsed.get("is_medicine")
+    if isinstance(raw_flag, str):
+        is_med = raw_flag.strip().lower() == "true"
+    elif isinstance(raw_flag, bool):
+        is_med = raw_flag
+    else:
+        is_med = False
 
-    height, width = image.shape
-    if width < 300 or height < 300:
-        return {
-            "valid": False,
-            "status": "low_resolution",
-            "message": "Image resolution bahut low hai.",
-        }
+    detected_type = str(parsed.get("detected_type", "")).strip().lower()
+    med_name = str(parsed.get("medicine_name", "")).strip()
+    comp = str(parsed.get("composition", "")).strip()
+    reason = str(parsed.get("rejection_reason", "")).strip()
 
-    # Blur check se pehle QR check taaki halka blurry Paytm QR bhi turant pakda jaye
-    is_qr, qr_message = detect_qr_code(image)
-    if is_qr:
-        return {
-            "valid": False,
-            "status": "qr_code",
-            "message": qr_message,
-        }
+    if (not is_med) or detected_type == "not_medicine":
+        return False, reason or NOT_MEDICINE_DEFAULT_MSG, "not_medicine"
 
-    blur_score = cv2.Laplacian(image, cv2.CV_64F).var()
-    if blur_score < 50:
+    if (
+        not med_name
+        or med_name.lower() in {"n/a", "na", "none", "null", "unknown", "not a medicine", "not_medicine"}
+        or is_payment_text(med_name)
+        or is_payment_text(comp)
+    ):
+        return False, reason or NOT_MEDICINE_DEFAULT_MSG, "not_medicine"
+
+    return True, "", detected_type
+
+
+def check_image(image_bytes: bytes) -> dict:
+    img = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return {"valid": False, "status": "invalid", "message": "Image open nahi ho rahi."}
+
+    h, w = img.shape
+    if w < 300 or h < 300:
+        return {"valid": False, "status": "low_resolution", "message": "Image resolution bahut low hai."}
+
+    try:
+        scale = min(1000 / max(h, w), 1.0)
+        scan = (
+            cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else img
+        )
+        nh, nw = scan.shape
+        detector = cv2.QRCodeDetector()
+        _, thresh = cv2.threshold(scan, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+        for candidate in (scan, thresh):
+            decoded, points, _ = detector.detectAndDecode(candidate)
+            if decoded and is_payment_text(decoded):
+                return {
+                    "valid": False,
+                    "status": "qr_code",
+                    "message": "Yeh payment QR code hai, dawai nahi. Kripya medicine photo upload karein.",
+                }
+            if points is not None and len(points) > 0:
+                _, _, bw, bh = cv2.boundingRect(points.reshape(-1, 2).astype(np.float32))
+                if (
+                    bw > 0
+                    and bh > 0
+                    and (bw * bh) / max(nh * nw, 1) >= 0.08
+                    and 0.60 <= (bw / bh) <= 1.60
+                ):
+                    return {
+                        "valid": False,
+                        "status": "qr_code",
+                        "message": "Yeh QR code hai, dawai nahi. Kripya medicine photo upload karein.",
+                    }
+    except Exception as e:
+        print(f"[MediScan] QR check skipped: {e}")
+
+    if cv2.Laplacian(img, cv2.CV_64F).var() < 50:
         return {
             "valid": False,
             "status": "blurry",
-            "message": "Image blurry hai. Please clear photo upload karein.",
+            "message": "Image blurry hai. Kripya clear photo upload karein.",
         }
 
-    return {
-        "valid": True,
-        "status": "good",
-        "blur_score": round(float(blur_score), 2),
-    }
+    return {"valid": True}
 
 
-def resize_image_for_vlm(
+def resize_image(
     image_bytes: bytes,
     fallback_mime: str = "image/jpeg",
     max_side: int = 1024,
     quality: int = 80,
 ) -> tuple[bytes, str]:
-    """Phone ki badi photo ko Vision API ke liye compress karta hai (fast upload)."""
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    img = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return image_bytes, fallback_mime
-
     h, w = img.shape[:2]
     scale = min(max_side / max(h, w), 1.0)
     if scale < 1.0:
-        img = cv2.resize(
-            img,
-            (int(w * scale), int(h * scale)),
-            interpolation=cv2.INTER_AREA,
-        )
-
+        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-    if ok:
-        return buf.tobytes(), "image/jpeg"
-    return image_bytes, fallback_mime
+    return (buf.tobytes(), "image/jpeg") if ok else (image_bytes, fallback_mime)
 
 
+def parse_conditions(raw: str) -> list[str]:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return []
+
+
+def extract_json(raw: str) -> str:
+    text = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    start, end = text.find("{"), text.rfind("}")
+    return text[start : end + 1] if start != -1 and end > start else text
+
+
+def make_cache_key(
+    typed_name: str,
+    image_bytes: bytes,
+    is_safety: bool,
+    problem: str,
+    conditions: list[str],
+    meds_or_allergy: str,
+) -> tuple[str, str]:
+    if is_safety:
+        conds = ",".join(sorted(clean_text(c) for c in conditions))
+        profile = f"{clean_text(problem)}|{conds}|{clean_text(meds_or_allergy)}"
+        profile_hash = hashlib.sha256(profile.encode()).hexdigest()[:16]
+        prefix = f"safety:{profile_hash}"
+    else:
+        prefix = "general"
+
+    name_part = safe_name_part(typed_name)
+    if image_bytes:
+        img_hash = hashlib.sha256(image_bytes).hexdigest()
+        key = f"{prefix}:img:{img_hash}:{name_part}" if name_part else f"{prefix}:img:{img_hash}"
+    else:
+        key = f"{prefix}:name:{name_part}"
+
+    return prefix, key
+
+
+# 5. RapidOCR Fallback & NVIDIA Retry Helpers
 def get_ocr_engine():
-    """Render (Linux) par lazy-load karta hai; Mac par skip ho jata hai."""
     global _ocr_engine
     if _ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
@@ -217,38 +508,27 @@ def get_ocr_engine():
 
 
 def extract_text_local_ocr(image_bytes: bytes) -> str:
-    """NVIDIA Vision 503 aane par original photo se local OCR text nikalta hai."""
     try:
-        arr = np.frombuffer(image_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        img = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return ""
-
         h, w = img.shape[:2]
         scale = min(1280 / max(h, w), 1.0)
         if scale < 1.0:
-            img = cv2.resize(
-                img,
-                (int(w * scale), int(h * scale)),
-                interpolation=cv2.INTER_AREA,
-            )
+            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
-        engine = get_ocr_engine()
-        result, _ = engine(img)
+        result, _ = get_ocr_engine()(img)
         if not result:
             return ""
 
-        lines = []
-        for item in result:
-            if len(item) >= 3:
-                text = str(item[1]).strip()
-                score = float(item[2])
-                if text and score >= 0.45:
-                    lines.append(text)
-
+        lines = [
+            str(item[1]).strip()
+            for item in result
+            if len(item) >= 3 and str(item[1]).strip() and float(item[2]) >= 0.45
+        ]
         return " ".join(lines).strip()
     except ImportError:
-        print("[MediScan] rapidocr-onnxruntime installed nahi hai (Linux/Render only).")
+        print("[MediScan] rapidocr-onnxruntime installed nahi hai (Linux/Render par chalega).")
         return ""
     except Exception as e:
         print(f"[MediScan] Local OCR error: {e}")
@@ -256,7 +536,6 @@ def extract_text_local_ocr(image_bytes: bytes) -> str:
 
 
 def is_transient_nvidia_error(err: Exception) -> bool:
-    """503 / content safety screening / temporary outage pehchanta hai."""
     msg = str(err).lower()
     keywords = (
         "503",
@@ -271,7 +550,6 @@ def is_transient_nvidia_error(err: Exception) -> bool:
 
 
 def call_nvidia_with_retry(request_fn, max_retries: int = 2, base_delay: float = 1.0):
-    """Demo-friendly max 2 quick retries (1s, 2s delay)."""
     last_error = None
     for attempt in range(max_retries + 1):
         try:
@@ -281,34 +559,31 @@ def call_nvidia_with_retry(request_fn, max_retries: int = 2, base_delay: float =
             if (not is_transient_nvidia_error(e)) or attempt == max_retries:
                 raise
             wait_sec = base_delay * (2 ** attempt)
-            print(
-                f"[NVIDIA retry {attempt + 1}/{max_retries}] 503/temp error mila, {wait_sec}s wait..."
-            )
+            print(f"[NVIDIA retry {attempt + 1}/{max_retries}] 503/temp error, {wait_sec}s wait...")
             time.sleep(wait_sec)
     raise last_error
 
 
 def call_nvidia_completion(
-    messages: list[dict],
+    prompt: str,
+    user_content,
     schema_name: str,
     schema_dict: dict,
-    temperature: float,
+    temp: float,
     max_tokens: int,
 ) -> str:
-    """Vision aur text-only dono calls ke liye single reusable NVIDIA helper."""
-
     def _do_request():
         return client.chat.completions.create(
             model=NVIDIA_MODEL,
-            messages=messages,
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user_content},
+            ],
             response_format={
                 "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "schema": schema_dict,
-                },
+                "json_schema": {"name": schema_name, "schema": schema_dict},
             },
-            temperature=temperature,
+            temperature=temp,
             max_tokens=max_tokens,
             extra_body={"reasoning_effort": "none"},
         )
@@ -317,109 +592,73 @@ def call_nvidia_completion(
     return response.choices[0].message.content or ""
 
 
-# 3. Helper functions for Safety Mode & JSON parsing
-def parse_conditions_form(raw: str) -> list[str]:
-    """Frontend se aayi JSON list string ko Python list me badalta hai."""
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, list):
-            return [str(item).strip() for item in parsed if str(item).strip()]
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return []
+# 6. Prompts (Strict Medicine-Only Gatekeeper + Simple Hinglish)
+STRICT_GATE_RULES = (
+    "SABSE PEHLA AUR ZARURI RULE (STRICT MEDICINE-ONLY FILTER):\n"
+    "Sirf yeh items ALLOW karo (is_medicine = true):\n"
+    "- tablet_strip: dawai ka patta / blister strip / box / loose goli ya capsule jiska label ya imprint saaf ho\n"
+    "- bottle_syrup: medicine bottle, syrup, tonic, suspension, ya liquid shishi\n"
+    "- cream_ointment: medicated cream, ointment, gel, balm, ya spray tube\n"
+    "- drops_inhaler: eye/ear/nasal drops, inhaler, ya rotacap\n"
+    "- injection_sachet: injection vial/ampoule, ORS/powder sachet\n"
+    "- medicine_name: kisi asli medicine brand ya generic/salt ka naam (jaise Dolo 650, Paracetamol, "
+    "Pan-D, Omez, Moxovas 0.2, Augmentin, Crocin, Digene, Betnovate, Shelcal, Volini, Eno, Becosules — "
+    "chhoti spelling ya OCR galti ho to bhi sahi pehchankar is_medicine = true rakho!)\n\n"
+    "In SABKO REJECT karo (is_medicine = false, detected_type = 'not_medicine'):\n"
+    "- Payment QR, ID card (Aadhaar/PAN), bill/receipt, bank slip, kitab/notes\n"
+    "- Insan/selfie, janwar, paudha, khana-peena, fruits, cold drink, chai\n"
+    "- Cosmetics (lipstick, shampoo, facewash, sabun, perfume, normal moisturizer)\n"
+    "- Kapde, bike/car, laptop/phone, diwar, pen, ya koi bhi non-medicine cheez\n"
+    "- General sawal, gibberish text, ya aisi photo jisme kuch padha hi na jaa sake\n\n"
+    "Agar is_medicine = false ho:\n"
+    "- detected_type = 'not_medicine'\n"
+    "- rejection_reason me 1 chhoti simple Hinglish line likho\n"
+    "- baaki medicine string fields me '' (aur list fields me []) rakhna.\n\n"
+)
 
-
-def extract_json_object(raw_content: str) -> str:
-    """AI response ke extra text ya ```json fences hata kar sirf JSON nikalta hai."""
-    cleaned = (
-        raw_content.strip()
-        .removeprefix("```json")
-        .removeprefix("```")
-        .removesuffix("```")
-        .strip()
-    )
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return cleaned[start : end + 1]
-    return cleaned
-
-
-def is_rejected_by_ai(clean_json: str) -> bool:
-    """Sirf payment/QR words hone par reject karta hai (valid medicines kabhi block nahi hongi)."""
-    print("[MediScan] AI JSON preview:", clean_json[:250])
-    try:
-        data = json.loads(clean_json)
-    except json.JSONDecodeError:
-        return False
-
-    if not isinstance(data, dict):
-        return False
-
-    name = str(data.get("medicine_name", "")).strip()
-    comp = str(data.get("composition", "")).strip()
-
-    return is_non_medicine_text(name) or is_non_medicine_text(comp)
-
-
-# 4. General Mode prompt (clean — no Rule 0, no hardcoded fever copy-paste bug)
 SYSTEM_PROMPT = (
-    "Tum ek helpful medical assistant ho jo gaon aur shehar ke aam logon ko "
-    "dawai ki jaankari bilkul aasan bol-chaal wali Hinglish me samjhata hai.\n\n"
-    "Strict Language Rules:\n"
-    "- Kathin Urdu ya shuddh Hindi shabd BILKUL use mat karo (jaise 'mashwara', 'gurde', "
-    "'jigar', 'garbhvati', 'stanpan', 'upyog', 'sunn hataaye').\n"
-    "- Unki jagah rozmarra ke aasan shabd likho: 'doctor ki salah', 'kidney', 'liver', "
-    "'pregnant mahila', 'doodh pilane wali maa', 'khane ke baad', 'goli'.\n\n"
-    "Field Rules:\n"
-    "1. uses: 1-2 aasan lines me sirf isi dawai ka asli kaam batao (kis bimari ya takleef me li jaati hai).\n"
-    "2. general_dosage: Bilkul aasan bhasha me batao ki kitni goli, din me kitni baar, "
-    "aur kab leni hai. Agar high-risk ya prescription-only dawai hai toh likho: "
-    "'Iski dose sirf doctor ki salah se hi lein.'\n"
-    "3. side_effects: Is dawai ke 3-4 aam side effects aasan shabdon me likho.\n"
-    "4. precautions: Is dawai ki 3 zaroori savdhaniyan aasan shabdon me likho.\n"
-    "5. voice_script: Sirf is field ko aasan bol-chaal wali Hindi (Devanagari script) me "
-    "2 chhoti lines me likho — pehli line me is dawai ka asli naam aur kaam, doosri line me dose/doctor salah. "
-    "Sentences ke beech '।' ya ',' lagao taaki voice clear aur natural pause ke saath bole.\n"
-    f"6. disclaimer: Bilkul yahi line likho — '{DEFAULT_WARNING}'"
+    STRICT_GATE_RULES
+    + "Agar is_medicine = true hai, to tum ek helpful medical assistant ho jo dawai ki jaankari "
+    "bilkul aasan bol-chaal wali Hinglish me samjhata hai.\n"
+    "- Kathin Urdu ya shuddh Hindi shabd mat likho (doctor ki salah, kidney, liver, pregnant mahila, doodh pilane wali maa, goli use karo).\n"
+    "- uses: 1-2 aasan lines me sirf isi dawai ka asli kaam.\n"
+    "- general_dosage: kitni goli/dose, din me kitni baar, kab leni hai. High-risk/Rx dawai ho to likho: 'Iski dose sirf doctor ki salah se hi lein.'\n"
+    "- side_effects: 3-4 aam side effects.\n"
+    "- precautions: 3 zaroori savdhaniyan.\n"
+    "- voice_script: sirf yeh field aasan Devanagari Hindi me 2 chhoti lines me (naam + kaam, phir dose/doctor salah).\n"
+    f"- disclaimer: '{DEFAULT_WARNING}'"
 )
 
 
-# 5. Safety Mode prompt (user ke saved problem se medicine match karta hai)
-def build_safety_system_prompt(
-    problem: str,
-    conditions: list[str],
-    current_meds_or_allergy: str,
-) -> str:
+def build_safety_prompt(problem: str, conditions: list[str], meds_or_allergy: str) -> str:
     cond_text = ", ".join(conditions) if conditions else "None"
-    meds_text = current_meds_or_allergy.strip() or "None"
-
+    meds_text = meds_or_allergy.strip() or "None"
     return (
         SYSTEM_PROMPT
-        + "\n\nSAFETY MODE CHECK (USER SAVED PROFILE):\n"
-        f"- Problem / Symptom: {problem}\n"
-        f"- Purani Bimari / Conditions: {cond_text}\n"
-        f"- Allergy ya abhi chal rahi dawai: {meds_text}\n\n"
-        "3-Color Match Rules:\n"
-        "1. safety_color = 'green': Medicine user ke problem ke liye aam taur par use hoti hai "
-        "AUR saved conditions, allergy, ya chal rahi dawai se koi bada conflict nahi hai. "
-        "('pakka kha lo' mat likho; 'match karti hai / aam taur par use hoti hai' likho.)\n"
-        "2. safety_color = 'yellow': Inme se koi bhi ho:\n"
-        "   - Partial match (sirf thoda problem cover kare)\n"
-        "   - Same salt / composition overlap user ki chal rahi dawai ke saath (double-dose risk)\n"
-        "   - Saved condition (jaise High BP, Diabetes, Kidney/Liver, Pregnancy, Acidity, Asthma) ki wajah se caution zaroori ho\n"
-        "3. safety_color = 'red': Inme se koi bhi ho:\n"
-        "   - Medicine user ke problem se match hi nahi karti\n"
-        "   - Direct allergy match ya serious condition clash ho\n\n"
-        "Extra Safety Field Rules:\n"
-        "- safety_color 'red' ya 'yellow' hone par BHI asli medicine ke poore uses, general_dosage, side_effects, aur precautions zaroor bharo.\n"
-        "- composition_warning: Agar user ki chal rahi dawai aur is dawai ka koi salt same hai toh us salt ka naam likho, warna khaali string '' rakho.\n"
-        "- final_warning: Sabse neeche dikhane ke liye 1-2 line ki clear Hinglish warning likho.\n"
-        "- voice_script (Devanagari): Is order me 3 chhoti lines likho — pehle green/yellow/red match status aur reason, phir short use/side effect, phir doctor warning."
+        + "\n\nSAFETY CHECK (sirf jab is_medicine = true ho; agar false ho to safety_color='red' aur is_problem_match=false bhar do):\n"
+        f"- Problem: {problem}\n- Conditions: {cond_text}\n- Allergy/Current meds: {meds_text}\n"
+        "- safety_color='green': problem se match aur koi conflict nahi.\n"
+        "- safety_color='yellow': partial match, same salt double-dose risk, ya saved condition caution.\n"
+        "- safety_color='red': mismatch, direct allergy, ya serious condition clash.\n"
+        "- red/yellow par bhi asli medicine ke uses, general_dosage, side_effects, precautions zaroor bharo.\n"
+        "- composition_warning: same salt overlap ho to naam likho, warna ''.\n"
+        "- final_warning: 1-2 line ki clear Hinglish warning.\n"
+        "- voice_script (Devanagari): pehle match status+reason, phir use/side effect, phir doctor warning."
     )
 
 
-# 6. Main API endpoint (General Mode + Safety Mode + QR Guard + OCR Fallback)
+# 7. Routes
+@app.get("/")
+def health_check():
+    return {
+        "status": "ok",
+        "service": "MediScan AI",
+        "database_type": DB_TYPE,
+        "database_name": DB_NAME,
+        "tables": [MedicineScan.__tablename__, ScanCache.__tablename__],
+    }
+
+
 @app.post("/analyze-medicine")
 async def analyze_medicine(
     medicine_name: str | None = Form(None),
@@ -429,140 +668,115 @@ async def analyze_medicine(
     conditions: str = Form("[]"),
     current_meds_or_allergy: str = Form(""),
 ):
-    typed_name = medicine_name.strip() if medicine_name else ""
-
+    typed_name = (medicine_name or "").strip()
     if not typed_name and not image:
         raise HTTPException(
             status_code=400,
-            detail="Medicine name ya image required hai.",
+            detail={"status": "empty_input", "message": "Medicine ka naam ya photo zaroori hai."},
         )
 
-    # Text search par bhi payment/QR keyword guard
-    if typed_name and is_non_medicine_text(typed_name):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "status": "not_medicine",
-                "message": "Yeh kisi dawai ka naam nahi hai. Kripya sahi medicine ka naam daalein.",
-            },
-        )
+    if typed_name:
+        is_bad, bad_msg = is_obvious_non_medicine_query(typed_name)
+        if is_bad:
+            raise HTTPException(
+                status_code=400,
+                detail={"status": "not_medicine", "message": bad_msg},
+            )
 
-    user_content = []
     image_bytes = b""
-
-    # Step A: Agar photo aayi hai to size, smart QR aur blur check + compression
+    fallback_mime = "image/jpeg"
     if image:
         image_bytes = await image.read()
-
         if not image_bytes:
             raise HTTPException(
                 status_code=400,
-                detail={
-                    "status": "empty_image",
-                    "message": "Please select a valid medicine image.",
-                },
+                detail={"status": "empty_image", "message": "Valid medicine image select karein."},
             )
-
         if len(image_bytes) > MAX_IMAGE_SIZE:
             raise HTTPException(
                 status_code=400,
-                detail={
-                    "status": "file_too_large",
-                    "message": "Photo 5 MB se badi hai. Chhoti ya crop ki hui photo upload karein.",
-                },
+                detail={"status": "file_too_large", "message": "Photo 5 MB se badi hai."},
             )
-
-        quality_result = check_image_quality(image_bytes)
-        if not quality_result["valid"]:
+        quality = check_image(image_bytes)
+        if not quality["valid"]:
             raise HTTPException(
                 status_code=400,
-                detail={
-                    "status": quality_result["status"],
-                    "message": quality_result["message"],
-                },
+                detail={"status": quality["status"], "message": quality["message"]},
             )
+        if image.content_type and image.content_type.startswith("image/"):
+            fallback_mime = image.content_type
 
-        fallback_mime = (
-            image.content_type
-            if image.content_type and image.content_type.startswith("image/")
-            else "image/jpeg"
-        )
-        compressed_bytes, compressed_mime = resize_image_for_vlm(
-            image_bytes, fallback_mime=fallback_mime, max_side=1024, quality=80
-        )
-        base64_image = base64.b64encode(compressed_bytes).decode("utf-8")
+    scan_type = "image" if image_bytes else "text"
+    is_safety = mode.strip().lower() == "safety" and bool(problem.strip())
+    cond_list = parse_conditions(conditions)
+    prefix, cache_key = make_cache_key(
+        typed_name, image_bytes, is_safety, problem, cond_list, current_meds_or_allergy
+    )
 
-        user_content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:{compressed_mime};base64,{base64_image}"},
-        })
+    # Step 1: Pehle DATABASE check karo (no API call agar mil jaye)
+    if not is_safety and not image_bytes:
+        # Purani + nayi pre-cached rows ke liye seedha medicine_scans check
+        hit = get_general_from_medicine_scans(clean_text(typed_name))
+        if hit:
+            print(f"[MediScan] DB HIT (medicine_scans): {clean_text(typed_name)}")
+            return hit
+
+    cached_data = get_from_scan_cache(cache_key)
+    if cached_data:
+        print(f"[MediScan] DB HIT (scan_cache): {cache_key}")
+        return cached_data
+
+    # Step 2: DB me nahi mila -> NVIDIA AI Gatekeeper + Analysis call
+    user_content = []
+    if image_bytes:
+        comp_bytes, comp_mime = resize_image(image_bytes, fallback_mime=fallback_mime)
+        b64 = base64.b64encode(comp_bytes).decode("utf-8")
+        user_content.append({"type": "image_url", "image_url": {"url": f"data:{comp_mime};base64,{b64}"}})
         user_content.append({
             "type": "text",
-            "text": "Is medicine ki photo ko analyze karke poori jaankari JSON me do.",
+            "text": "Pehle check karo ki photo medicine (patta/tablet/bottle/syrup/cream/drops/box) hai ya nahi. Agar hai to poori jaankari JSON me do, warna is_medicine=false karo.",
         })
-
-    # Step B: Agar dawai ka naam type kiya gaya hai
     if typed_name:
         user_content.append({
             "type": "text",
-            "text": f"Is medicine ki poori jaankari JSON me do: {typed_name}",
+            "text": f"Pehle check karo ki yeh asli medicine ka naam hai ya nahi: '{typed_name}'. Agar hai to poori jaankari JSON me do, warna is_medicine=false karo.",
         })
 
-    # Step C: Choose General Mode vs Safety Mode
-    is_safety = mode.strip().lower() == "safety" and bool(problem.strip())
-
     if is_safety:
-        active_prompt = build_safety_system_prompt(
-            problem=problem.strip(),
-            conditions=parse_conditions_form(conditions),
-            current_meds_or_allergy=current_meds_or_allergy,
+        prompt = build_safety_prompt(problem.strip(), cond_list, current_meds_or_allergy)
+        schema_cls, schema_name, temp, max_tokens = (
+            SafetyMedicineGateOutput,
+            "SafetyMedicineGateOutput",
+            0.15,
+            1050,
         )
-        schema_cls = SafetyMedicineLLMOutput
-        schema_name = "SafetyMedicineLLMOutput"
-        max_tokens = 1000
-        temperature = 0.15
     else:
-        active_prompt = SYSTEM_PROMPT
-        schema_cls = MedicineInfo
-        schema_name = "MedicineInfo"
-        max_tokens = 600
-        temperature = 0.2
+        prompt = SYSTEM_PROMPT
+        schema_cls, schema_name, temp, max_tokens = (
+            GeneralMedicineGateOutput,
+            "GeneralMedicineGateOutput",
+            0.15,
+            650,
+        )
 
     schema_dict = schema_cls.model_json_schema()
 
-    # Step D: NVIDIA Vision (max 2 quick retries) -> 503 par Local RapidOCR + NVIDIA Text Fallback
     try:
         try:
-            raw_content = call_nvidia_completion(
-                messages=[
-                    {"role": "system", "content": active_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                schema_name=schema_name,
-                schema_dict=schema_dict,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            raw = call_nvidia_completion(prompt, user_content, schema_name, schema_dict, temp, max_tokens)
             print("[MediScan] Success via NVIDIA direct call")
-
         except Exception as vision_err:
-            # Sirf image upload + 503/temp error par Local OCR fallback chalega
             if not (image_bytes and is_transient_nvidia_error(vision_err)):
                 raise
 
-            print(
-                f"[MediScan] Vision 503/temp error mila -> Local OCR fallback start: {vision_err}"
-            )
+            print(f"[MediScan] Vision 503/temp error -> Local OCR fallback start: {vision_err}")
             ocr_text = extract_text_local_ocr(image_bytes)
             print(f"[MediScan] OCR extracted text: {ocr_text}")
 
-            if ocr_text and is_non_medicine_text(ocr_text):
+            if ocr_text and is_payment_text(ocr_text):
                 raise HTTPException(
                     status_code=400,
-                    detail={
-                        "status": "qr_code",
-                        "message": "Yeh kisi payment QR ya non-medicine card ka photo hai. Kripya medicine strip ya box scan karein.",
-                    },
+                    detail={"status": "qr_code", "message": "Yeh payment QR ya non-medicine card hai."},
                 )
 
             fallback_inputs = []
@@ -576,51 +790,36 @@ async def analyze_medicine(
                     status_code=400,
                     detail={
                         "status": "ocr_empty",
-                        "message": "AI image server abhi busy hai aur photo se text bhi saaf nahi padha gaya. Kripya clear photo lein ya naam search karein.",
+                        "message": "AI image server busy hai aur photo se text saaf nahi padha gaya. Clear medicine photo lein ya naam search karein.",
                     },
                 )
 
             fallback_prompt = (
-                "Yeh text ek medicine strip/box ki photo se local OCR dwara nikala gaya hai "
-                "(isme chhoti OCR spelling galti jaise 0/O ya 1/I ho sakti hai). "
-                "Sahi dawai pehchaankar poori jaankari JSON me do:\n\n"
+                "Yeh text photo se local OCR dwara nikala gaya hai (0/O ya 1/I jaisi chhoti galti ho sakti hai). "
+                "Pehle strict check karo ki yeh kisi medicine strip/bottle/cream/box ka text hai ya nahi. "
+                "Agar kisi bill, ID card, QR, menu, kitab ya random cheez ka text hai to is_medicine=false karo:\n\n"
                 + "\n".join(fallback_inputs)
             )
-
-            raw_content = call_nvidia_completion(
-                messages=[
-                    {"role": "system", "content": active_prompt},
-                    {"role": "user", "content": fallback_prompt},
-                ],
-                schema_name=schema_name,
-                schema_dict=schema_dict,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            raw = call_nvidia_completion(prompt, fallback_prompt, schema_name, schema_dict, temp, max_tokens)
             print("[MediScan] Success via Local OCR + NVIDIA Text Fallback")
 
-        clean_json = extract_json_object(raw_content)
+        clean_json = extract_json(raw)
+        parsed = json.loads(clean_json)
 
-        # Pydantic validation se pehle hi payment / QR guard check
-        if is_rejected_by_ai(clean_json):
+        # Step 3: Strict Medicine-Only check (reject hone par DB me kuch save nahi hoga)
+        is_allowed, reject_msg, detected_type = check_ai_medicine_gate(parsed)
+        if not is_allowed:
+            print(f"[MediScan] REJECTED (not medicine): {reject_msg}")
             raise HTTPException(
                 status_code=400,
-                detail={
-                    "status": "qr_code",
-                    "message": "Yeh kisi payment QR ya non-medicine card ka input hai. Kripya sahi medicine scan ya search karein.",
-                },
+                detail={"status": "not_medicine", "message": reject_msg},
             )
+
+        payload_only = {k: v for k, v in parsed.items() if k not in GATE_FIELDS}
 
         if is_safety:
-            med_llm = SafetyMedicineLLMOutput.model_validate_json(clean_json)
-            print(
-                "Safety Mode:",
-                med_llm.medicine_name,
-                "| Color:",
-                med_llm.safety_color,
-            )
-
-            return SafetyMedicineResponse(
+            med_llm = SafetyMedicineLLMOutput.model_validate(payload_only)
+            result = SafetyMedicineResponse(
                 medicine_name=med_llm.medicine_name,
                 composition=med_llm.composition,
                 uses=med_llm.uses,
@@ -637,16 +836,33 @@ async def analyze_medicine(
                     composition_warning=med_llm.composition_warning.strip(),
                 ),
                 final_warning=med_llm.final_warning.strip() or DEFAULT_WARNING,
-            )
+            ).model_dump()
 
-        med_data = MedicineInfo.model_validate_json(clean_json)
-        print("General Mode:", med_data.medicine_name, "| Salts:", med_data.composition)
-        return med_data
+            save_to_scan_cache(cache_key, result["medicine_name"], result, detected_type)
+            ai_name_part = safe_name_part(result["medicine_name"])
+            if ai_name_part:
+                name_key = f"{prefix}:name:{ai_name_part}"
+                if name_key != cache_key:
+                    save_to_scan_cache(name_key, result["medicine_name"], result, detected_type)
+
+            print(f"[MediScan] SAFETY SAVED [{detected_type}]: {result['medicine_name']}")
+            return result
+
+        # General Mode: medicine_scans me 1 clean row + scan_cache me image/alias key
+        med_info = MedicineInfo.model_validate(payload_only)
+        result = save_general_to_medicine_scans(med_info, scan_type=scan_type)
+
+        save_to_scan_cache(cache_key, result["medicine_name"], result, detected_type)
+        ai_name_part = safe_name_part(result["medicine_name"])
+        if ai_name_part:
+            name_key = f"{prefix}:name:{ai_name_part}"
+            if name_key != cache_key:
+                save_to_scan_cache(name_key, result["medicine_name"], result, detected_type)
+
+        print(f"[MediScan] GENERAL SAVED [{detected_type}]: {result['medicine_name']}")
+        return result
 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"NVIDIA NIM API error: {str(e)}",
-        )
+        raise HTTPException(status_code=500, detail=f"NVIDIA NIM API error: {str(e)}")
