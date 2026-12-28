@@ -13,7 +13,9 @@ if not RAW_DATABASE_URL:
 
 # Render/Heroku purana postgres:// de to SQLAlchemy ke liye postgresql:// me badal do
 if RAW_DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = RAW_DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = RAW_DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif RAW_DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = RAW_DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 else:
     DATABASE_URL = RAW_DATABASE_URL
 
